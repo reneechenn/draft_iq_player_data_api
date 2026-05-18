@@ -20,8 +20,29 @@ function computeAgeFromBirthDate(birthDate) {
   return age >= 0 ? age : null;
 }
 
+function derivePitchingPositions(rawPositions, depthChartPosition, saves) {
+  const out = [...new Set((rawPositions || []).map((p) => String(p).toUpperCase()))];
+  if (!out.includes('P')) return out;
+
+  const role = String(depthChartPosition || '').toUpperCase();
+  const looksStarter = role.includes('SP') || role.includes('START');
+  const looksReliever = role.includes('RP') || role.includes('RELIEF') || role.includes('BULLPEN') || role.includes('CL') || role.includes('CLOS');
+  const savesNum = Number(saves) || 0;
+
+  if (looksStarter && !out.includes('SP')) out.push('SP');
+  if (looksReliever && !out.includes('RP')) out.push('RP');
+
+  // Fallback role inference: pitchers with saves are relievers.
+  if (!out.includes('RP') && savesNum > 0) out.push('RP');
+
+  // Final fallback: if still ambiguous, default to SP so starters remain discoverable.
+  if (!out.includes('SP') && !out.includes('RP')) out.push('SP');
+  return out;
+}
+
 function rowToPlayer(row) {
-  const positions = JSON.parse(row.positions || '[]');
+  const rawPositions = JSON.parse(row.positions || '[]');
+  const positions = derivePitchingPositions(rawPositions, row.depth_chart_position, row.sv);
   const isPitcher = positions.map((p) => String(p).toUpperCase()).includes('P');
   const strikeouts = isPitcher ? row.pitcher_k : row.hitter_k;
   return {
@@ -30,7 +51,7 @@ function rowToPlayer(row) {
     name:        row.name,
     playerName:  row.player_name,
     positions,
-    position:    row.position,
+    position:    positions.join(','),
     mlbTeam:     row.mlb_team,
     mlbTeamId:   row.mlb_team_id,
     status:      row.status,
