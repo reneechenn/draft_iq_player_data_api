@@ -341,7 +341,7 @@ function App() {
   async function handlePushUsage() {
     try {
       const data = await readJson(
-        await request("/api/v1/usage", {
+        await request("/api/v1/analytics/usage", {
           method: "POST",
           apiKey: apiKey.trim(),
           body: { event: "draft_view", timestamp: new Date().toISOString(), metadata: { source: "demo" } },
