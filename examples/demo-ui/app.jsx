@@ -88,13 +88,14 @@ function topCategoryBadges(zScores, statGroup) {
 }
 
 function ValuationsSection({ apiKey }) {
-  const [numTeams, setNumTeams] = useState("10");
-  const [budget,   setBudget]   = useState("260");
-  const [group,    setGroup]    = useState("all");
-  const [loading,  setLoading]  = useState(false);
-  const [result,   setResult]   = useState(null);
-  const [error,    setError]    = useState(null);
-  const [showAll,  setShowAll]  = useState(false);
+  const [numTeams,   setNumTeams]   = useState("10");
+  const [budget,     setBudget]     = useState("260");
+  const [ageFactor,  setAgeFactor]  = useState(false);
+  const [group,      setGroup]      = useState("all");
+  const [loading,    setLoading]    = useState(false);
+  const [result,     setResult]     = useState(null);
+  const [error,      setError]      = useState(null);
+  const [showAll,    setShowAll]    = useState(false);
 
   async function runValuations() {
     if (!apiKey.trim()) {
@@ -112,8 +113,9 @@ function ValuationsSection({ apiKey }) {
           apiKey: apiKey.trim(),
           body: {
             leagueSettings: {
-              numTeams: Number(numTeams) || 10,
-              budget:   Number(budget)   || 260,
+              numTeams:  Number(numTeams) || 10,
+              budget:    Number(budget)   || 260,
+              ageFactor: ageFactor,
             },
             draftState: {},
           },
@@ -156,6 +158,14 @@ function ValuationsSection({ apiKey }) {
             type="number" min="50" max="999" value={budget}
             onChange={(e) => setBudget(e.target.value)}
             className="val-input-sm"
+          />
+        </label>
+        <label className="val-label">
+          Age Factor
+          <input
+            type="checkbox" checked={ageFactor}
+            onChange={(e) => setAgeFactor(e.target.checked)}
+            style={{marginLeft:"0.4rem"}}
           />
         </label>
         <button type="button" onClick={runValuations} disabled={loading}>
@@ -205,6 +215,7 @@ function ValuationsSection({ apiKey }) {
                   <th>Pos</th>
                   <th style={{width:"2.5rem"}}>Grp</th>
                   <th style={{width:"4rem"}}>z-score</th>
+                  <th style={{width:"4rem"}}>Age</th>
                   <th>Categories</th>
                 </tr>
               </thead>
@@ -226,6 +237,9 @@ function ValuationsSection({ apiKey }) {
                       </span>
                     </td>
                     <td className="muted">{v.zScore}</td>
+                    <td className="muted" title={v.ageAdjustment ? `${v.ageAdjustment.multiplier}×` : undefined}>
+                      {v.ageAdjustment?.age ?? "—"}
+                    </td>
                     <td>{topCategoryBadges(v.zScores, v.statGroup)}</td>
                   </tr>
                 ))}

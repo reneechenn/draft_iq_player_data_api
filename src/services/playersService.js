@@ -7,22 +7,40 @@ function tryGetDb() {
 }
 
 /** Convert a DB row back to the camelCase PlayerStub shape. */
+function computeAgeFromBirthDate(birthDate) {
+  if (!birthDate) return null;
+  const birth = new Date(`${birthDate}T00:00:00Z`);
+  if (Number.isNaN(birth.getTime())) return null;
+  const now = new Date();
+  let age = now.getUTCFullYear() - birth.getUTCFullYear();
+  const beforeBirthday =
+    now.getUTCMonth() < birth.getUTCMonth() ||
+    (now.getUTCMonth() === birth.getUTCMonth() && now.getUTCDate() < birth.getUTCDate());
+  if (beforeBirthday) age -= 1;
+  return age >= 0 ? age : null;
+}
+
 function rowToPlayer(row) {
+  const positions = JSON.parse(row.positions || '[]');
+  const isPitcher = positions.map((p) => String(p).toUpperCase()).includes('P');
+  const strikeouts = isPitcher ? row.pitcher_k : row.hitter_k;
   return {
     playerId:    row.player_id,
     mlbPersonId: row.mlb_person_id,
     name:        row.name,
     playerName:  row.player_name,
-    positions:   JSON.parse(row.positions || '[]'),
+    positions,
     position:    row.position,
     mlbTeam:     row.mlb_team,
     mlbTeamId:   row.mlb_team_id,
     status:      row.status,
     isAvailable: row.is_available === 1,
+    age:         computeAgeFromBirthDate(row.birth_date),
+    birthDate:   row.birth_date || null,
     depthChartRank:     row.depth_chart_rank,
     depthChartPosition: row.depth_chart_position,
     ab:   row.ab,  r:   row.r,   h:   row.h,   hr:  row.hr,
-    rbi:  row.rbi, bb:  row.bb,  k:   row.k,   sb:  row.sb,
+    rbi:  row.rbi, bb:  row.bb,  k:   strikeouts,   sb:  row.sb,
     avg:  row.avg, obp: row.obp, slg: row.slg,
     era:  row.era, whip: row.whip, w: row.w, sv: row.sv, ip: row.ip, k9: row.k9,
     fpts: row.fpts,
@@ -166,14 +184,14 @@ const STATS_JOIN_SQL = `
     p.player_id, p.mlb_person_id, p.name, p.player_name,
     p.positions,  p.position,     p.mlb_team, p.mlb_team_id,
     p.status,     p.is_available,
-    p.depth_chart_rank, p.depth_chart_position,
+    p.depth_chart_rank, p.depth_chart_position, p.birth_date,
     COALESCE(hs.ab,  0) AS ab,
     COALESCE(hs.r,   0) AS r,
     COALESCE(hs.h,   0) AS h,
     COALESCE(hs.hr,  0) AS hr,
     COALESCE(hs.rbi, 0) AS rbi,
     COALESCE(hs.bb,  0) AS bb,
-    COALESCE(hs.k,   0) AS k,
+    COALESCE(hs.k,   0) AS hitter_k,
     COALESCE(hs.sb,  0) AS sb,
     COALESCE(hs.avg, 0) AS avg,
     COALESCE(hs.obp, 0) AS obp,
@@ -182,6 +200,7 @@ const STATS_JOIN_SQL = `
     COALESCE(ps.whip, 0) AS whip,
     COALESCE(ps.w,    0) AS w,
     COALESCE(ps.sv,   0) AS sv,
+    COALESCE(ps.k,    0) AS pitcher_k,
     COALESCE(ps.ip,   0) AS ip,
     COALESCE(ps.k9,   0) AS k9,
     (
