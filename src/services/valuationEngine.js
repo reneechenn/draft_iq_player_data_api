@@ -51,6 +51,13 @@ const DEFAULTS = {
   minIP:  40,
   // Season to use for stats (defaults to last calendar year)
   statSeason: null,
+  // US-11.1: 'last1' = use only the most recent season (default); 'last3' = weighted 3-year average
+  statsWindow: 'last1',
+  // US-11.3: age factor — disabled by default (single-year leagues); set to true for dynasty
+  ageFactor: false,
+  // Default age multiplier curve anchors. Ages between anchor points are linearly interpolated.
+  // Ages below the minimum anchor use the minimum anchor's value; above maximum use that value.
+  ageCurve: { 22: 1.05, 24: 1.0, 28: 1.0, 30: 0.94, 32: 0.90, 35: 0.85 },
   // Scoring categories
   hittingCategories:  ['hr', 'r', 'rbi', 'sb', 'avg'],
   pitchingCategories: ['w', 'k', 'sv', 'era', 'whip'],
@@ -68,28 +75,38 @@ const DEFAULTS = {
   },
   // Availability/role adjustment settings (US rubric: injury + depth chart used).
   availability: {
+    // US-11.4: multipliers per injury status. Override via VALUATION_INJURY_DISCOUNTS env var (JSON).
+    // minors / dfa are 0.0 — player is not on the active roster; they contribute nothing this season.
     injuryMultipliers: {
-      active: 1.0,
-      dtd: 0.95,
-      day_to_day: 0.95,
-      probable: 0.97,
+      active:      1.0,
+      dtd:         0.97,
+      day_to_day:  0.97,
+      probable:    0.99,
       questionable: 0.9,
-      il_7: 0.9,
-      il_10: 0.85,
-      il_15: 0.8,
-      il_60: 0.55,
-      out: 0.6,
-      suspended: 0.75,
-      bereavement: 0.85,
-      restricted: 0.75,
+      il_7:        0.95,
+      il_10:       0.95,
+      il_15:       0.93,
+      il_60:       0.6,
+      out:         0.6,
+      suspended:   0.75,
+      bereavement: 0.9,
+      restricted:  0.75,
+      minors:      0.0,
+      dfa:         0.0,
     },
+    // US-11.5: multipliers per depth-chart rank. Override via VALUATION_DEPTH_CURVE env var (JSON).
+    // null (uncharted) = 0.5 — player may be a starter not yet on a depth chart.
+    // 4+ (deep bench)  = 0.4 — confirmed low on the depth chart.
     depthRankMultipliers: {
       '1': 1.0,
-      '2': 0.75,
-      '3': 0.55,
-      defaultBench: 0.4,
+      '2': 0.9,
+      '3': 0.7,
+      '4+': 0.4,
+      uncharted: 0.5,
     },
   },
+  // US-11.5: opt-out of depth-chart factor per league (true = apply, false = skip)
+  depthChartFactor: true,
 };
 
 const HITTER_POSITION_KEYS = new Set(['C', '1B', '2B', '3B', 'SS', 'OF', 'UTIL', 'DH']);
@@ -150,42 +167,125 @@ function normalizeStatusKey(status) {
     .replace(/[^a-z0-9]+/g, '_');
 }
 
-function injuryMultiplierForStatus(status, settings) {
-  const map = settings?.availability?.injuryMultipliers || DEFAULTS.availability.injuryMultipliers;
-  const normalized = normalizeStatusKey(status);
-  if (!normalized || normalized === 'active') return 1.0;
-  if (Object.prototype.hasOwnProperty.call(map, normalized)) return Number(map[normalized]) || 1.0;
-  // Handle common IL statuses like "il-10", "il10", "10-day il".
-  if (normalized.includes('il_60') || normalized.includes('60_day_il')) return Number(map.il_60) || 0.55;
-  if (normalized.includes('il_15') || normalized.includes('15_day_il')) return Number(map.il_15) || 0.8;
-  if (normalized.includes('il_10') || normalized.includes('10_day_il')) return Number(map.il_10) || 0.85;
-  if (normalized.includes('il_7') || normalized.includes('7_day_il')) return Number(map.il_7) || 0.9;
-  if (normalized.includes('dtd') || normalized.includes('day_to_day')) return Number(map.dtd) || 0.95;
-  if (normalized.includes('out')) return Number(map.out) || 0.6;
-  return 1.0;
+/**
+ * US-11.4: Reads the injury multiplier map — DEFAULTS merged with the
+ * VALUATION_INJURY_DISCOUNTS env var (JSON object) and any per-request override.
+ */
+function resolveInjuryMap(settings) {
+  const base = { ...DEFAULTS.availability.injuryMultipliers, ...(settings?.availability?.injuryMultipliers || {}) };
+  const env = process.env.VALUATION_INJURY_DISCOUNTS;
+  if (env) {
+    try { return { ...base, ...JSON.parse(env) }; } catch (_) {}
+  }
+  return base;
 }
 
+/**
+ * US-11.4: Returns { multiplier, statusKey } for the player's current injury status.
+ * multiplier is 0.0 for minors/DFA (player not on active roster this season).
+ * @returns {{ multiplier: number, statusKey: string }}
+ */
+function injuryMultiplierForStatus(status, settings) {
+  const map = resolveInjuryMap(settings);
+  const normalized = normalizeStatusKey(status);
+  const rawStatus = String(status || '').toLowerCase().trim();
+
+  if (!normalized || normalized === 'active') return { multiplier: 1.0, statusKey: 'active' };
+
+  if (Object.prototype.hasOwnProperty.call(map, normalized)) {
+    return { multiplier: Number(map[normalized]), statusKey: normalized };
+  }
+
+  // Handle common IL status strings from the ingest layer
+  if (normalized.includes('il_60') || normalized.includes('60_day') || rawStatus.includes('60-day')) {
+    return { multiplier: Number(map.il_60) ?? 0.6, statusKey: 'il_60' };
+  }
+  if (normalized.includes('il_15') || normalized.includes('15_day') || rawStatus.includes('15-day')) {
+    return { multiplier: Number(map.il_15) ?? 0.93, statusKey: 'il_15' };
+  }
+  if (normalized.includes('il_10') || normalized.includes('10_day') || rawStatus.includes('10-day')) {
+    return { multiplier: Number(map.il_10) ?? 0.95, statusKey: 'il_10' };
+  }
+  if (normalized.includes('il_7') || normalized.includes('7_day') || rawStatus.includes('7-day')) {
+    return { multiplier: Number(map.il_7) ?? 0.95, statusKey: 'il_7' };
+  }
+  if (normalized.includes('dtd') || normalized.includes('day_to_day')) {
+    return { multiplier: Number(map.dtd) ?? 0.97, statusKey: 'dtd' };
+  }
+  if (normalized.includes('minors') || normalized === 'min') {
+    return { multiplier: Number(map.minors) ?? 0.0, statusKey: 'minors' };
+  }
+  if (normalized.includes('dfa')) {
+    return { multiplier: Number(map.dfa) ?? 0.0, statusKey: 'dfa' };
+  }
+  if (normalized.includes('out')) {
+    return { multiplier: Number(map.out) ?? 0.6, statusKey: 'out' };
+  }
+
+  return { multiplier: 1.0, statusKey: normalized };
+}
+
+/**
+ * US-11.5: Returns { multiplier, depthChartAdjustment } for the player's depth-chart rank.
+ * Respects leagueSettings.depthChartFactor (default true).
+ * Configurable via VALUATION_DEPTH_CURVE env var (merged into settings by mergeSettings).
+ * @returns {{ multiplier: number, depthChartAdjustment: { rank: number|null, multiplier: number } }}
+ */
 function depthChartMultiplier(row, statGroup, settings) {
-  const cfg = settings?.availability?.depthRankMultipliers || DEFAULTS.availability.depthRankMultipliers;
-  const rank = Number(row.depth_chart_rank || row.depthChartRank || 0);
+  // Opt-out: if league disables depth-chart factor return 1.0 with no adjustment
+  if (settings?.depthChartFactor === false) {
+    return { multiplier: 1.0, depthChartAdjustment: { rank: null, multiplier: 1.0 } };
+  }
+
+  const cfg  = settings?.availability?.depthRankMultipliers || DEFAULTS.availability.depthRankMultipliers;
+  const rawRank = row.depth_chart_rank ?? row.depthChartRank ?? null;
+  const rank = rawRank !== null && rawRank !== undefined ? Number(rawRank) : null;
   const role = String(row.depth_chart_position || row.depthChartPosition || '').toUpperCase();
 
-  if (rank === 1) {
-    // Slight role-aware boosts for high leverage/locked roles.
-    if (statGroup === 'pitching' && (role.includes('CL') || role.includes('RP'))) return 1.03;
-    if (statGroup === 'hitting' && (role.includes('DH') || role.includes('UTIL'))) return 1.01;
-    return Number(cfg['1']) || 1.0;
+  let multiplier;
+  if (rank === null || rank === 0) {
+    // Uncharted player — may be a starter not yet on depth chart
+    multiplier = Number(cfg.uncharted ?? cfg.defaultBench ?? 0.5);
+  } else if (rank === 1) {
+    // Small role-aware boost for locked high-leverage roles
+    if (statGroup === 'pitching' && (role.includes('CL') || role.includes('RP'))) {
+      multiplier = Math.min(1.1, (Number(cfg['1']) || 1.0) + 0.03);
+    } else {
+      multiplier = Number(cfg['1']) || 1.0;
+    }
+  } else if (rank === 2) {
+    multiplier = Number(cfg['2']) || 0.9;
+  } else if (rank === 3) {
+    multiplier = Number(cfg['3']) || 0.7;
+  } else {
+    // rank 4 and beyond — deep bench
+    multiplier = Number(cfg['4+'] ?? cfg.defaultBench ?? 0.4);
   }
-  if (rank === 2) return Number(cfg['2']) || 0.75;
-  if (rank >= 3) return Number(cfg['3']) || 0.55;
-  return Number(cfg.defaultBench) || 0.4;
+
+  return { multiplier, depthChartAdjustment: { rank, multiplier } };
 }
 
+/**
+ * US-11.4: Returns combined availability multiplier and the injury breakdown.
+ * minors/DFA are 0.0 — they bypass the depth-chart calc and the floor clamp.
+ * @returns {{ multiplier: number, injuryAdjustment: { status: string, multiplier: number } }}
+ */
+/**
+ * Returns combined availability multiplier plus both adjustment breakdowns for the response.
+ * @returns {{ multiplier: number, injuryAdjustment: object, depthChartAdjustment: object }}
+ */
 function availabilityMultiplier(row, statGroup, settings) {
-  const injury = injuryMultiplierForStatus(row.status, settings);
-  const depth = depthChartMultiplier(row, statGroup, settings);
-  // Keep adjustment bounded so it is meaningful but not dominant.
-  return Math.max(0.25, Math.min(1.1, injury * depth));
+  const { multiplier: injuryMult, statusKey } = injuryMultiplierForStatus(row.status, settings);
+  const injuryAdjustment = { status: statusKey, multiplier: injuryMult };
+
+  // Players in the minors / DFA / released don't contribute this season — return 0 directly
+  if (injuryMult <= 0) {
+    return { multiplier: 0.0, injuryAdjustment, depthChartAdjustment: null };
+  }
+
+  const { multiplier: depthMult, depthChartAdjustment } = depthChartMultiplier(row, statGroup, settings);
+  const combined = Math.max(0.25, Math.min(1.1, injuryMult * depthMult));
+  return { multiplier: combined, injuryAdjustment, depthChartAdjustment };
 }
 
 // ── DB loader ─────────────────────────────────────────────────────────────────
@@ -206,7 +306,7 @@ function loadStatRows(season, group) {
       const rows = db.prepare(`
         SELECT
           p.player_id, p.name, p.positions, p.mlb_team, p.status, p.is_available,
-          p.depth_chart_rank, p.depth_chart_position,
+          p.depth_chart_rank, p.depth_chart_position, p.birth_date,
           ps.games_played, ps.ab, ps.r,  ps.h,  ps.hr, ps.rbi, ps.bb,
           ps.k,  ps.sb, ps.avg, ps.obp, ps.slg, ps.ops,
           ps.w,  ps.l,  ps.era, ps.whip, ps.k9, ps.ip, ps.sv, ps.hld
@@ -218,6 +318,238 @@ function loadStatRows(season, group) {
     } catch (_) {}
   }
   return [];
+}
+
+/**
+ * Resolves the canonical "stat season" for valuation: explicit override or
+ * last-completed calendar year.  Centralised so all call-sites agree.
+ * @param {object} settings — merged league settings
+ * @returns {number}
+ */
+function getStatSeason(settings) {
+  return Number(settings?.statSeason) || (new Date().getFullYear() - 1);
+}
+
+/**
+ * US-11.3: Parses the age multiplier curve from leagueSettings or the
+ * VALUATION_AGE_CURVE env var.  Falls back to DEFAULTS.ageCurve.
+ * @param {object|undefined} inputCurve
+ * @returns {object} — { [age: string]: multiplier }
+ */
+function parseAgeCurve(inputCurve) {
+  if (inputCurve && typeof inputCurve === 'object' && !Array.isArray(inputCurve)) {
+    return inputCurve;
+  }
+  const envCurve = process.env.VALUATION_AGE_CURVE;
+  if (envCurve) {
+    try { return JSON.parse(envCurve); } catch (_) {}
+  }
+  return DEFAULTS.ageCurve;
+}
+
+/**
+ * US-11.3: Compute the age multiplier for a player given their birth date and
+ * the valuation season.  Age is measured at April 1 of the season (MLB opening day proxy).
+ *
+ * Uses linear interpolation between anchor points in the curve.
+ *
+ * @param {string|null} birthDate  — "YYYY-MM-DD"
+ * @param {number}      season     — e.g. 2025
+ * @param {object}      curve      — merged age curve from settings
+ * @returns {{ age: number|null, multiplier: number }}
+ */
+function computeAgeMultiplier(birthDate, season, curve) {
+  if (!birthDate) return { age: null, multiplier: 1.0 };
+
+  const birth   = new Date(birthDate + 'T00:00:00Z');
+  const refDate = new Date(`${season}-04-01T00:00:00Z`);
+  if (isNaN(birth.getTime())) return { age: null, multiplier: 1.0 };
+
+  // Age in whole years at April 1 of the season
+  let age = refDate.getUTCFullYear() - birth.getUTCFullYear();
+  const notYetBirthday =
+    refDate.getUTCMonth() < birth.getUTCMonth() ||
+    (refDate.getUTCMonth() === birth.getUTCMonth() && refDate.getUTCDate() < birth.getUTCDate());
+  if (notYetBirthday) age--;
+
+  // Build sorted anchor list from the curve object
+  const anchors = Object.entries(curve)
+    .map(([a, m]) => [Number(a), Number(m)])
+    .sort((a, b) => a[0] - b[0]);
+
+  if (!anchors.length) return { age, multiplier: 1.0 };
+
+  // Clamp to curve range
+  if (age <= anchors[0][0]) return { age, multiplier: anchors[0][1] };
+  if (age >= anchors[anchors.length - 1][0]) return { age, multiplier: anchors[anchors.length - 1][1] };
+
+  // Linear interpolation between the two surrounding anchors
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const [a0, m0] = anchors[i];
+    const [a1, m1] = anchors[i + 1];
+    if (age >= a0 && age <= a1) {
+      const t = (age - a0) / (a1 - a0);
+      return { age, multiplier: m0 + t * (m1 - m0) };
+    }
+  }
+  return { age, multiplier: 1.0 };
+}
+
+/**
+ * US-11.1: Loads player stat rows weighted across the N most recent completed seasons.
+ *
+ * Weights (most-recent → oldest): [0.50, 0.30, 0.20] by default.
+ *
+ * Counting stats (HR, R, RBI, …) — straight weighted average of season totals.
+ * Rate   stats  (AVG, OBP, SLG, ERA, WHIP, K9) — volume-weighted average so
+ *   a player with 600 AB in year 1 and 10 AB in year 2 isn't distorted by
+ *   the small-sample rate.
+ *
+ * Returns the same shape as loadStatRows() so callers are interchangeable.
+ *
+ * @param {'hitting'|'pitching'} group
+ * @param {number[]} [weights=[0.5, 0.3, 0.2]]
+ * @returns {Array<object>}
+ */
+function loadWeightedStatRows(group, weights = [0.5, 0.3, 0.2]) {
+  const db = tryGetDb();
+  if (!db) return [];
+  try {
+    // Find the N most recent seasons that actually have data for this group
+    const seasonRows = db.prepare(
+      `SELECT DISTINCT season FROM player_stats WHERE stat_group = ? ORDER BY season DESC LIMIT ?`
+    ).all(group, weights.length);
+    if (!seasonRows.length) return [];
+    const seasons = seasonRows.map((r) => r.season);
+
+    // Load all rows for those seasons in one query
+    const placeholders = seasons.map(() => '?').join(',');
+    const rows = db.prepare(`
+      SELECT
+        p.player_id, p.name, p.positions, p.mlb_team, p.status, p.is_available,
+        p.depth_chart_rank, p.depth_chart_position, p.birth_date,
+        ps.season, ps.games_played, ps.ab, ps.r, ps.h, ps.hr, ps.rbi, ps.bb,
+        ps.k, ps.sb, ps.avg, ps.obp, ps.slg, ps.ops,
+        ps.w, ps.l, ps.era, ps.whip, ps.k9, ps.ip, ps.sv, ps.hld
+      FROM players p
+      JOIN player_stats ps ON p.player_id = ps.player_id
+      WHERE ps.stat_group = ? AND ps.season IN (${placeholders})
+    `).all(group, ...seasons);
+
+    if (!rows.length) return [];
+
+    // Group rows by player, sorted newest season first
+    const byPlayer = new Map();
+    for (const row of rows) {
+      if (!byPlayer.has(row.player_id)) byPlayer.set(row.player_id, []);
+      byPlayer.get(row.player_id).push(row);
+    }
+
+    const COUNTING = ['games_played', 'ab', 'r', 'h', 'hr', 'rbi', 'bb', 'k', 'sb', 'w', 'l', 'ip', 'sv', 'hld'];
+    const RATE     = ['avg', 'obp', 'slg', 'ops', 'era', 'whip', 'k9'];
+    const RATE_VOL = { avg: 'ab', obp: 'ab', slg: 'ab', ops: 'ab', era: 'ip', whip: 'ip', k9: 'ip' };
+
+    const result = [];
+    for (const [, playerRows] of byPlayer) {
+      // Newest season first
+      playerRows.sort((a, b) => b.season - a.season);
+
+      // Start from the most-recent row for all non-stat metadata fields
+      const merged = { ...playerRows[0] };
+      delete merged.season;
+
+      // Weighted counting stats
+      for (const stat of COUNTING) {
+        let sum = 0, totalW = 0;
+        for (let i = 0; i < playerRows.length; i++) {
+          const w = weights[i] || 0;
+          if (w > 0) { sum += (playerRows[i][stat] || 0) * w; totalW += w; }
+        }
+        merged[stat] = totalW > 0 ? sum / totalW : 0;
+      }
+
+      // Volume-weighted rate stats
+      for (const stat of RATE) {
+        const volField = RATE_VOL[stat];
+        let num = 0, den = 0;
+        for (let i = 0; i < playerRows.length; i++) {
+          const w   = weights[i] || 0;
+          const vol = (playerRows[i][volField] || 0) * w;
+          if (w > 0 && vol > 0) {
+            num += (playerRows[i][stat] || 0) * vol;
+            den += vol;
+          }
+        }
+        merged[stat] = den > 0 ? num / den : 0;
+      }
+
+      result.push(merged);
+    }
+    return result;
+  } catch (_) {
+    return [];
+  }
+}
+
+/**
+ * US-11.2: Load player_projections rows for a given season + group + source.
+ * Returns [] when the DB is unavailable or no projection rows exist.
+ *
+ * @param {number} season
+ * @param {'hitting'|'pitching'} group
+ * @param {string} source  — 'steamer' | 'zips' | 'manual' (from VALUATION_PROJECTION_SOURCE)
+ * @returns {Array<object>}
+ */
+function loadProjectionRows(season, group, source) {
+  const db = tryGetDb();
+  if (!db) return [];
+  try {
+    // player_projections has the same columns as player_stats but also `source`
+    const rows = db.prepare(`
+      SELECT
+        p.player_id, p.name, p.positions, p.mlb_team, p.status, p.is_available,
+        p.depth_chart_rank, p.depth_chart_position, p.birth_date,
+        pr.games_played, pr.ab, pr.r,  pr.h,  pr.hr, pr.rbi, pr.bb,
+        pr.k, pr.sb, pr.avg, pr.obp, pr.slg, pr.ops,
+        pr.w, pr.l, pr.era, pr.whip, pr.k9, pr.ip, pr.sv, pr.hld
+      FROM player_projections pr
+      JOIN players p ON p.player_id = pr.player_id
+      WHERE pr.season = ? AND pr.stat_group = ? AND pr.source = ?
+    `).all(season, group, source);
+    return rows;
+  } catch (_) {
+    return [];
+  }
+}
+
+/**
+ * US-11.2: Returns the correct stat rows based on settings.statsWindow and
+ * whether projections are available for the upcoming season.
+ *
+ * Priority:
+ *   1. player_projections (upcoming season, VALUATION_PROJECTION_SOURCE)
+ *   2. player_stats (historical, respecting statsWindow: last1 | last3)
+ *
+ * @param {object} settings  — merged league settings
+ * @param {number} season    — the historical season to use as fallback
+ * @param {'hitting'|'pitching'} group
+ * @returns {{ rows: Array<object>, usedProjectionSource: string|null }}
+ */
+function loadStatRowsForSettings(settings, season, group) {
+  const projSource    = process.env.VALUATION_PROJECTION_SOURCE || 'steamer';
+  const upcomingSeason = new Date().getFullYear(); // projections are for the current/upcoming year
+
+  if (settings.useProjections !== false) {
+    const projRows = loadProjectionRows(upcomingSeason, group, projSource);
+    if (projRows.length > 0) {
+      return { rows: projRows, usedProjectionSource: projSource };
+    }
+  }
+
+  const rows = settings.statsWindow === 'last3'
+    ? loadWeightedStatRows(group)
+    : loadStatRows(season, group);
+  return { rows, usedProjectionSource: null };
 }
 
 // ── Core computation ──────────────────────────────────────────────────────────
@@ -323,7 +655,13 @@ function projectRowsWithReliability(rows, statGroup, settings) {
   return rows.map((row) => {
     const sample = Math.max(0, Number(row[volumeField]) || 0);
     const expectedVolume = sample > 0 ? sample : fallbackVolume;
-    const availMult = availabilityMultiplier(row, statGroup, settings);
+    const { multiplier: availMult, injuryAdjustment, depthChartAdjustment } = availabilityMultiplier(row, statGroup, settings);
+
+    // US-11.3: age factor — only applied when leagueSettings.ageFactor === true
+    const { age, multiplier: ageMult } = settings.ageFactor
+      ? computeAgeMultiplier(row.birth_date, getStatSeason(settings), settings.ageCurve)
+      : { age: null, multiplier: 1.0 };
+    const combinedMult = availMult * ageMult;
 
     if (isHitting) {
       const relHR = reliabilityFactor(sample, kMap.hr);
@@ -346,16 +684,19 @@ function projectRowsWithReliability(rows, statGroup, settings) {
 
       return {
         ...row,
-        ab: expectedVolume * availMult,
-        h: projAvg * expectedVolume * availMult,
-        hr: projHrRate * expectedVolume * availMult,
-        r: projRRate * expectedVolume * availMult,
-        rbi: projRbiRate * expectedVolume * availMult,
-        sb: projSbRate * expectedVolume * availMult,
-        bb: (Number(row.bb) || 0) * availMult,
-        k: (Number(row.k) || 0) * availMult,
+        ab: expectedVolume * combinedMult,
+        h: projAvg * expectedVolume * combinedMult,
+        hr: projHrRate * expectedVolume * combinedMult,
+        r: projRRate * expectedVolume * combinedMult,
+        rbi: projRbiRate * expectedVolume * combinedMult,
+        sb: projSbRate * expectedVolume * combinedMult,
+        bb: (Number(row.bb) || 0) * combinedMult,
+        k: (Number(row.k) || 0) * combinedMult,
         avg: projAvg,
         availabilityMultiplier: availMult,
+        injuryAdjustment,
+        depthChartAdjustment,
+        ageAdjustment: { age, multiplier: ageMult },
       };
     }
 
@@ -379,13 +720,16 @@ function projectRowsWithReliability(rows, statGroup, settings) {
 
     return {
       ...row,
-      ip: expectedVolume * availMult,
-      w: projWRate * expectedVolume * availMult,
-      k: projKRate * expectedVolume * availMult,
-      sv: projSvRate * expectedVolume * availMult,
+      ip: expectedVolume * combinedMult,
+      w: projWRate * expectedVolume * combinedMult,
+      k: projKRate * expectedVolume * combinedMult,
+      sv: projSvRate * expectedVolume * combinedMult,
       era: projEra,
       whip: projWhip,
       availabilityMultiplier: availMult,
+      injuryAdjustment,
+      depthChartAdjustment,
+      ageAdjustment: { age, multiplier: ageMult },
     };
   });
 }
@@ -533,6 +877,9 @@ function assignDollarValues(
       depthChartRank: Number(p.depth_chart_rank) || null,
       depthChartPosition: p.depth_chart_position || null,
       availabilityMultiplier: Number(p.availabilityMultiplier) || 1,
+      injuryAdjustment:     p.injuryAdjustment     || null,
+      depthChartAdjustment: p.depthChartAdjustment || null,
+      ageAdjustment:        p.ageAdjustment        || null,
       dollarValue,
       projectedValue: dollarValue,  // pre-draft: projected = dollar value
       rank:           p.rank,
@@ -1058,6 +1405,10 @@ function mergeSettings(leagueSettings = {}) {
     minAB:               Number(leagueSettings.minAB)               || DEFAULTS.minAB,
     minIP:               Number(leagueSettings.minIP)               || DEFAULTS.minIP,
     statSeason:          Number(leagueSettings.statSeason)          || null,
+    statsWindow:         leagueSettings.statsWindow === 'last3' ? 'last3' : DEFAULTS.statsWindow,
+    ageFactor:           leagueSettings.ageFactor === true,
+    ageCurve:            parseAgeCurve(leagueSettings.ageCurve),
+    depthChartFactor:    leagueSettings.depthChartFactor === false ? false : DEFAULTS.depthChartFactor,
     hittingCategories:   leagueSettings.hittingCategories  || DEFAULTS.hittingCategories,
     pitchingCategories:  leagueSettings.pitchingCategories || DEFAULTS.pitchingCategories,
     // Keep Set types — don't allow override for now (US-5.3 can extend)
@@ -1073,10 +1424,12 @@ function mergeSettings(leagueSettings = {}) {
         ...DEFAULTS.availability.injuryMultipliers,
         ...inputInjury,
       },
-      depthRankMultipliers: {
-        ...DEFAULTS.availability.depthRankMultipliers,
-        ...inputDepth,
-      },
+      depthRankMultipliers: (() => {
+        const envCurve = process.env.VALUATION_DEPTH_CURVE;
+        let envDepth = {};
+        if (envCurve) { try { envDepth = JSON.parse(envCurve); } catch (_) {} }
+        return { ...DEFAULTS.availability.depthRankMultipliers, ...envDepth, ...inputDepth };
+      })(),
     },
   };
 }
@@ -1218,16 +1571,17 @@ function computeValuations(hitterRows, pitcherRows, poolPlayers, settings) {
  */
 function runValuations(leagueSettings = {}, draftState = {}) {
   const settings = mergeSettings(leagueSettings);
-  // Default to last calendar year if no specific season is requested
-  const season   = settings.statSeason || (new Date().getFullYear() - 1);
+  const season   = getStatSeason(settings);
 
-  // STEP 1: Load all hitter and pitcher stat rows for the target season
-  const allHitters  = loadStatRows(season, 'hitting');
-  const allPitchers = loadStatRows(season, 'pitching');
+  // STEP 1: Load all hitter and pitcher stat rows for the target season (or 3-year weighted,
+  //         or projections if available — US-11.2)
+  const { rows: allHitters,  usedProjectionSource: hitterProjSource  } = loadStatRowsForSettings(settings, season, 'hitting');
+  const { rows: allPitchers, usedProjectionSource: pitcherProjSource } = loadStatRowsForSettings(settings, season, 'pitching');
+  const usedProjectionSource = hitterProjSource || pitcherProjSource || null;
   const allPoolPlayers = loadPlayerPool();
 
   if (!allHitters.length && !allPitchers.length) {
-    return { valuations: [], meta: { season, note: 'No player stats found — run import-stats first' } };
+    return { valuations: [], meta: { season, statsWindow: settings.statsWindow, usedProjectionSource, note: 'No player stats found — run import-stats first' } };
   }
 
   // If a live draft is in progress, only value players who haven't been picked yet
@@ -1298,23 +1652,33 @@ function runValuations(leagueSettings = {}, draftState = {}) {
 
   const hitterCount  = valuations.filter((v) => v.statGroup === 'hitting').length;
   const pitcherCount = valuations.filter((v) => v.statGroup === 'pitching').length;
-  const totalValue   = valuations.reduce((s, v) => s + v.dollarValue, 0);
+  // For draft-state logic, "totalValue" should represent remaining (available) pool value.
+  // Purchased players are included in the response for UI value-gap display, but not in this
+  // remaining-pool total so the metric trends downward as the draft advances.
+  const remainingPoolValue = availableValuations.reduce((s, v) => s + v.dollarValue, 0);
+  const purchasedProjectedValue = purchasedValuations.reduce((s, v) => s + v.dollarValue, 0);
+  const totalValueIncludingPurchased = remainingPoolValue + purchasedProjectedValue;
   const isDraftActive = Array.isArray(draftState.purchasedPlayers)
     ? draftState.purchasedPlayers.length > 0
     : !!(draftState.teamBudgets || draftState.filledRosterSlots);
 
   const meta = {
     season,
-    numTeams:         effectiveSettings.numTeams,
+    statsWindow:           settings.statsWindow,
+    usedProjectionSource:  usedProjectionSource,
+    numTeams:              effectiveSettings.numTeams,
     budget:           effectiveSettings.budget,
     hitterSlots:      effectiveSettings.numTeams * effectiveSettings.hitterSlotsPerTeam,
     pitcherSlots:     effectiveSettings.numTeams * effectiveSettings.pitcherSlotsPerTeam,
     hitterCount,
     pitcherCount,
-    totalValue,
+    totalValue: remainingPoolValue,
+    remainingPoolValue,
+    purchasedProjectedValue,
+    totalValueIncludingPurchased,
     targetTotalValue: effectiveSettings.numTeams * effectiveSettings.budget,
     valuationCount:   valuations.length,
-    calibrationError: roundCurrency(totalValue - (effectiveSettings.numTeams * effectiveSettings.budget)),
+    calibrationError: roundCurrency(remainingPoolValue - (effectiveSettings.numTeams * effectiveSettings.budget)),
     isDraftActive,
     draftBudget:      effectiveSettings._draftBudgetMeta || null,
     rosterSlotConfig: {
@@ -1330,11 +1694,11 @@ function runValuations(leagueSettings = {}, draftState = {}) {
 
 function getExclusionDiagnostics(leagueSettings = {}, draftState = {}, opts = {}) {
   const settings = mergeSettings(leagueSettings);
-  const season = settings.statSeason || (new Date().getFullYear() - 1);
+  const season = getStatSeason(settings);
   const targetIds = Array.isArray(opts.playerIds) ? opts.playerIds.filter(Boolean) : [];
 
-  const allHitters = loadStatRows(season, 'hitting');
-  const allPitchers = loadStatRows(season, 'pitching');
+  const { rows: allHitters  } = loadStatRowsForSettings(settings, season, 'hitting');
+  const { rows: allPitchers } = loadStatRowsForSettings(settings, season, 'pitching');
   const allPoolPlayers = loadPlayerPool();
 
   const purchasedIds = new Set(
@@ -1397,6 +1761,8 @@ module.exports = {
   applyDraftStateOverrides,
   computeRemainingSlotsByPosition,
   loadStatRows,
+  loadWeightedStatRows,
+  loadProjectionRows,
   DEFAULTS,
   HITTER_POSITIONS_SET,
   PITCHER_POSITIONS_SET,

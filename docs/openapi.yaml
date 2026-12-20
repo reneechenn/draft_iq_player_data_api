@@ -326,6 +326,63 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /admin/events:
+    post:
+      summary: Inject a synthetic push-notification event for demos (US-13.3)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, playerId]
+              properties:
+                type: { type: string, enum: [player.injury, player.transaction, player.depthChart] }
+                playerId: { type: string }
+                payload: { type: object }
+      responses:
+        '201': { description: Event created }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /events/stream:
+    get:
+      summary: Server-Sent Events stream of player notification events (US-13.2)
+      parameters:
+        - in: query
+          name: playerIds
+          schema: { type: string }
+          description: Comma-separated player IDs to filter on
+        - in: query
+          name: since
+          schema: { type: integer }
+          description: Resume from last received event id
+      responses:
+        '200':
+          description: SSE stream (text/event-stream)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /events/webhook:
+    post:
+      summary: Register a webhook URL for push delivery (US-13.2)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [webhookUrl]
+              properties:
+                webhookUrl: { type: string, format: uri }
+      responses:
+        '200': { description: Webhook registered }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
   /admin/keys/{keyId}/usage:
     get:
       summary: Recent usage rows for an API key (US-10.4)
@@ -481,9 +538,31 @@ components:
         mlbTeam: { type: string }
         statGroup: { type: string, enum: [hitting, pitching, unscored] }
         projectedValue: { type: number }
+        dollarValue: { type: number }
         rank: { type: integer }
         purchasePrice: { type: number, nullable: true, description: "Set when this player is in draftState.purchasedPlayers" }
         valueGap: { type: number, nullable: true, description: "projectedValue - purchasePrice; null for available players" }
+        # US-11.4: per-player injury status discount (e.g. IL-60 → 0.6 multiplier)
+        injuryAdjustment:
+          type: object
+          nullable: true
+          properties:
+            status: { type: string, description: "Normalised status key — active | dtd | il_10 | il_15 | il_60 | minors | dfa | …" }
+            multiplier: { type: number, description: "0.0 (minors/DFA) to 1.0 (active)" }
+        # US-11.5: per-player depth-chart rank discount
+        depthChartAdjustment:
+          type: object
+          nullable: true
+          properties:
+            rank: { type: integer, nullable: true, description: "1 = starter; null = uncharted" }
+            multiplier: { type: number, description: "0.4 (deep bench) to 1.0 (rank 1)" }
+        # US-11.3: dynasty-league age multiplier (only present when leagueSettings.ageFactor=true)
+        ageAdjustment:
+          type: object
+          nullable: true
+          properties:
+            age: { type: integer, nullable: true, description: "Age at April 1 of the season" }
+            multiplier: { type: number, description: "1.05 (≤22) to 0.85 (35+)" }
 
     Recommendation:
       type: object
