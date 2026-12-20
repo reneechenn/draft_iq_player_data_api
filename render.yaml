@@ -1,25 +1,22 @@
 services:
   - type: web
-    name: player-data-api
+    name: draftiq-player-api
     runtime: node
+    plan: free
     buildCommand: npm install
     startCommand: npm start
+    healthCheckPath: /health
     envVars:
       - key: NODE_ENV
         value: production
+      # Free plan has no persistent disk. The SQLite file is rebuilt on each
+      # boot from the bundled seed data plus the boot-time MLB ingestion pass.
       - key: DB_PATH
-        value: /data/players.db
+        value: data/players.db
       - key: SCHEDULER_ENABLED
         value: "true"
+      # Shared secret the DraftIQ backend sends as PLAYER_API_KEY.
       - key: API_LICENSE_KEY
-        sync: false
-      - key: ADMIN_API_KEY
-        sync: false
-      - key: SESSION_SECRET
-        sync: false
-      - key: TRUST_PROXY
-        value: "true"
-    disk:
-      name: players-db
-      mountPath: /data
-      sizeGB: 1
+        generateValue: true
+      - key: ADMIN_PASSWORD
+        generateValue: true
