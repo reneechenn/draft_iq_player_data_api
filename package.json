@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "jest --runInBand",
+    "test": "jest --runInBand --forceExit",
     "test:watch": "jest --watch",
     "import-csv": "node scripts/csv-to-players.js",
     "import-mlb": "node scripts/fetch-mlb-data.js",
@@ -14,7 +14,8 @@
     "import-injuries": "node src/jobs/ingestInjuries.js",
     "import-depth-charts": "node src/jobs/ingestDepthCharts.js",
     "import-transactions": "node src/jobs/ingestTransactions.js",
-    "import-stats": "node src/jobs/ingestStats.js"
+    "import-stats": "node src/jobs/ingestStats.js",
+    "import-projections": "node scripts/import-projections.js"
   },
   "jest": {
     "testEnvironment": "node",
@@ -36,6 +37,7 @@
   },
   "devDependencies": {
     "jest": "^30.3.0",
+    "js-yaml": "^4.1.0",
     "supertest": "^7.2.2"
   }
 }

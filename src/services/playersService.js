@@ -7,22 +7,61 @@ function tryGetDb() {
 }
 
 /** Convert a DB row back to the camelCase PlayerStub shape. */
+function computeAgeFromBirthDate(birthDate) {
+  if (!birthDate) return null;
+  const birth = new Date(`${birthDate}T00:00:00Z`);
+  if (Number.isNaN(birth.getTime())) return null;
+  const now = new Date();
+  let age = now.getUTCFullYear() - birth.getUTCFullYear();
+  const beforeBirthday =
+    now.getUTCMonth() < birth.getUTCMonth() ||
+    (now.getUTCMonth() === birth.getUTCMonth() && now.getUTCDate() < birth.getUTCDate());
+  if (beforeBirthday) age -= 1;
+  return age >= 0 ? age : null;
+}
+
+function derivePitchingPositions(rawPositions, depthChartPosition, saves) {
+  const out = [...new Set((rawPositions || []).map((p) => String(p).toUpperCase()))];
+  if (!out.includes('P')) return out;
+
+  const role = String(depthChartPosition || '').toUpperCase();
+  const looksStarter = role.includes('SP') || role.includes('START');
+  const looksReliever = role.includes('RP') || role.includes('RELIEF') || role.includes('BULLPEN') || role.includes('CL') || role.includes('CLOS');
+  const savesNum = Number(saves) || 0;
+
+  if (looksStarter && !out.includes('SP')) out.push('SP');
+  if (looksReliever && !out.includes('RP')) out.push('RP');
+
+  // Fallback role inference: pitchers with saves are relievers.
+  if (!out.includes('RP') && savesNum > 0) out.push('RP');
+
+  // Final fallback: if still ambiguous, default to SP so starters remain discoverable.
+  if (!out.includes('SP') && !out.includes('RP')) out.push('SP');
+  return out;
+}
+
 function rowToPlayer(row) {
+  const rawPositions = JSON.parse(row.positions || '[]');
+  const positions = derivePitchingPositions(rawPositions, row.depth_chart_position, row.sv);
+  const isPitcher = positions.map((p) => String(p).toUpperCase()).includes('P');
+  const strikeouts = isPitcher ? row.pitcher_k : row.hitter_k;
   return {
     playerId:    row.player_id,
     mlbPersonId: row.mlb_person_id,
     name:        row.name,
     playerName:  row.player_name,
-    positions:   JSON.parse(row.positions || '[]'),
-    position:    row.position,
+    positions,
+    position:    positions.join(','),
     mlbTeam:     row.mlb_team,
     mlbTeamId:   row.mlb_team_id,
     status:      row.status,
     isAvailable: row.is_available === 1,
+    age:         computeAgeFromBirthDate(row.birth_date),
+    birthDate:   row.birth_date || null,
     depthChartRank:     row.depth_chart_rank,
     depthChartPosition: row.depth_chart_position,
     ab:   row.ab,  r:   row.r,   h:   row.h,   hr:  row.hr,
-    rbi:  row.rbi, bb:  row.bb,  k:   row.k,   sb:  row.sb,
+    rbi:  row.rbi, bb:  row.bb,  k:   strikeouts,   sb:  row.sb,
     avg:  row.avg, obp: row.obp, slg: row.slg,
     era:  row.era, whip: row.whip, w: row.w, sv: row.sv, ip: row.ip, k9: row.k9,
     fpts: row.fpts,
@@ -166,14 +205,14 @@ const STATS_JOIN_SQL = `
     p.player_id, p.mlb_person_id, p.name, p.player_name,
     p.positions,  p.position,     p.mlb_team, p.mlb_team_id,
     p.status,     p.is_available,
-    p.depth_chart_rank, p.depth_chart_position,
+    p.depth_chart_rank, p.depth_chart_position, p.birth_date,
     COALESCE(hs.ab,  0) AS ab,
     COALESCE(hs.r,   0) AS r,
     COALESCE(hs.h,   0) AS h,
     COALESCE(hs.hr,  0) AS hr,
     COALESCE(hs.rbi, 0) AS rbi,
     COALESCE(hs.bb,  0) AS bb,
-    COALESCE(hs.k,   0) AS k,
+    COALESCE(hs.k,   0) AS hitter_k,
     COALESCE(hs.sb,  0) AS sb,
     COALESCE(hs.avg, 0) AS avg,
     COALESCE(hs.obp, 0) AS obp,
@@ -182,6 +221,7 @@ const STATS_JOIN_SQL = `
     COALESCE(ps.whip, 0) AS whip,
     COALESCE(ps.w,    0) AS w,
     COALESCE(ps.sv,   0) AS sv,
+    COALESCE(ps.k,    0) AS pitcher_k,
     COALESCE(ps.ip,   0) AS ip,
     COALESCE(ps.k9,   0) AS k9,
     (
@@ -268,6 +308,39 @@ const SORTABLE_FIELDS = new Set([
   'fpts',
 ]);
 
+const MLB_TEAM_IDS = {
+  ARI: 109,
+  ATL: 144,
+  BAL: 110,
+  BOS: 111,
+  CHC: 112,
+  CIN: 113,
+  CLE: 114,
+  COL: 115,
+  CWS: 145,
+  DET: 116,
+  HOU: 117,
+  KC: 118,
+  LAA: 108,
+  LAD: 119,
+  MIA: 146,
+  MIL: 158,
+  MIN: 142,
+  NYM: 121,
+  NYY: 147,
+  OAK: 133,
+  PHI: 143,
+  PIT: 134,
+  SD: 135,
+  SEA: 136,
+  SF: 137,
+  STL: 138,
+  TB: 139,
+  TEX: 140,
+  TOR: 141,
+  WAS: 120,
+};
+
 function stringHash(input) {
   let hash = 0;
   const text = String(input || '');
@@ -291,33 +364,51 @@ function parseMlbPersonId(value) {
   return match ? toPositiveInt(match[1]) : null;
 }
 
+function parseMlbTeamId(value) {
+  const asNumber = toPositiveInt(value);
+  if (asNumber) return asNumber;
+  const match = String(value || '').match(/^mlb-(\d+)$/i);
+  return match ? toPositiveInt(match[1]) : null;
+}
+
 function inferMlbPersonId(player, index) {
   return (
     parseMlbPersonId(player.mlbPersonId) ||
     parseMlbPersonId(player.playerId) ||
     parseMlbPersonId(player.id) ||
-    ((stringHash(`${player.playerName || ''}|${player.team || ''}|${index}`) % 900000) + 100000)
+    ((stringHash(`${player.playerName || ''}|${player.mlbTeam || player.team || ''}|${index}`) % 900000) + 100000)
   );
 }
 
 function normalizePlayerRecord(player, index) {
   const mlbPersonId = inferMlbPersonId(player, index);
-  const { id, ...rest } = player;
+  const mlbTeam = String(player.mlbTeam || player.team || '').trim().toUpperCase();
+  const teamId = parseMlbTeamId(player.mlbTeamId) || MLB_TEAM_IDS[mlbTeam] || null;
+  const name = String(player.name || player.playerName || '').trim();
+  const positions = normalizePositions(player, name);
+  const status = String(player.status || 'active').trim().toLowerCase() || 'active';
+  const isAvailable = parseAvailability(player.isAvailable);
+  const { id, team, ...rest } = player;
   return {
     ...rest,
+    name,
+    playerName: name,
+    positions,
+    position: positions.join(','),
+    mlbTeam,
+    mlbTeamId: teamId ? `mlb-${teamId}` : null,
     mlbPersonId,
     playerId: `mlb-${mlbPersonId}`,
+    status,
+    isAvailable,
   };
 }
 
 function loadPlayers() {
-  let players = fallbackPlayers;
-  try {
-    if (fs.existsSync(playersPath)) {
-      players = JSON.parse(fs.readFileSync(playersPath, 'utf8'));
-    }
-  } catch (_) {}
-  return players.map(normalizePlayerRecord);
+  // DB-only mode: player list must come from the database.
+  const dbPlayers = loadPlayersFromDb();
+  if (dbPlayers) return dbPlayers;
+  return [];
 }
 
 function firstValue(value) {
@@ -444,13 +535,15 @@ function buildPlayersQuery(query = {}) {
 
 function matchesSearch(player, search) {
   if (!search) return true;
-  const name = String(player.playerName || '').toLowerCase();
-  const team = String(player.team || '').toLowerCase();
-  const position = String(player.position || '').toLowerCase();
+  const name = String(player.name || player.playerName || '').toLowerCase();
+  const team = String(player.mlbTeam || '').toLowerCase();
+  const teamId = String(player.mlbTeamId || '').toLowerCase();
+  const position = String((player.positions || []).join(',') || player.position || '').toLowerCase();
   const playerId = String(player.playerId || '').toLowerCase();
   return (
     name.includes(search) ||
     team.includes(search) ||
+    teamId.includes(search) ||
     position.includes(search) ||
     playerId.includes(search)
   );
@@ -461,10 +554,18 @@ function matchesTeam(player, teams) {
   return teams.includes(String(player.mlbTeam || '').toUpperCase());
 }
 
+// Pitcher position aliases: SP/RP/P are all stored as 'P' after ingest normalization
+const PITCHER_ALIASES = new Set(['SP', 'RP', 'P']);
+
 function matchesPosition(player, positions) {
   if (!positions.length) return true;
   const tokens = playerPositionTokens(player);
-  return positions.some((position) => tokens.includes(position));
+  return positions.some((position) => {
+    if (tokens.includes(position)) return true;
+    // If query asks for SP or RP or P, match any pitcher (stored as 'P')
+    if (PITCHER_ALIASES.has(position) && tokens.some((t) => PITCHER_ALIASES.has(t))) return true;
+    return false;
+  });
 }
 
 function matchesRanges(player, ranges) {
